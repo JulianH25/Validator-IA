@@ -1,4 +1,11 @@
-"""Importa los archivos crudos de un tracker y los deja en el formato común v1."""
+"""Importa la salida de un tracker y la deja en el formato común v1.
+
+Formatos admitidos (un solo archivo JSON cada uno, sin CSV):
+  - Tracker C: JSON con formato "tracker-resultados" (seq_0003_variante.json).
+  - Tracker B: JSON con video, canales (poligono/linea), eventos y detecciones
+    dentro del mismo archivo (seq_0006_resultados.json).
+Se mantienen los formatos antiguos con CSV (tracker A y tracker B + CSV).
+"""
 
 from __future__ import annotations
 
@@ -122,7 +129,9 @@ def desde_tracker_a(tray, conteos, canales, meta, desfase=0):
 
 # ---------------------------------------------------------------- tracker B
 
-def desde_tracker_b(resultados, detecciones_csv, desfase=0):
+def desde_tracker_b(resultados, detecciones_csv=None, desfase=0):
+    """Tracker B. Si no se da `detecciones_csv`, las detecciones se leen del
+    propio JSON (campo «detecciones»)."""
     r = leer_json(resultados)
     v = r["video"]
     ancho, alto = int(v["ancho"]), int(v["alto"])
@@ -141,7 +150,14 @@ def desde_tracker_b(resultados, detecciones_csv, desfase=0):
             "linea_y": round(linea_y, 1),
         })
 
-    detecciones = _detecciones(leer_csv(detecciones_csv), desfase)
+    if detecciones_csv is not None:
+        filas = leer_csv(detecciones_csv)
+    elif isinstance(r.get("detecciones"), list):
+        filas = r["detecciones"]
+    else:
+        raise ErrorImportacion(
+            "El JSON no trae detecciones y no se indicó un CSV de detecciones.")
+    detecciones = _detecciones(filas, desfase)
     eventos = [{
         "cuadro": int(e["cuadro"]) + desfase,
         "canal": num_canal(e["canal"]),
@@ -216,7 +232,8 @@ def desde_tracker_c(ruta):
 def necesita_conversion(rutas):
     """True si hay CSV del tracker o un JSON que aún no está en formato común."""
     return any(
-        Path(r).suffix.lower() == ".csv" or _clasificar(r) == "tracker_c"
+        Path(r).suffix.lower() == ".csv"
+        or _clasificar(r) in ("tracker_c", "resultados_completo")
         for r in rutas
     )
 
@@ -237,7 +254,8 @@ def _json(ruta):
 
 
 def _clasificar(ruta):
-    """'trayectorias', 'conteos', 'detecciones', 'canales', 'meta', 'resultados' o None."""
+    """'trayectorias', 'conteos', 'detecciones', 'canales', 'meta', 'resultados',
+    'resultados_completo', 'tracker_c' o None."""
     ruta = Path(ruta)
     ext = ruta.suffix.lower()
     if ext == ".csv":
@@ -258,6 +276,11 @@ def _clasificar(ruta):
             return "tracker_c"
         canales = d.get("canales")
         if isinstance(d.get("eventos"), list) and isinstance(canales, list) and "video" in d:
+            # Con «poligono» en los canales es el tracker B; si además trae las
+            # detecciones dentro, no necesita CSV.
+            if isinstance(d.get("detecciones"), list) and d["detecciones"] \
+                    and isinstance(canales[0], dict) and "poligono" in canales[0]:
+                return "resultados_completo"
             return "resultados"
         if isinstance(canales, list) and canales and isinstance(canales[0], dict) and "caja" in canales[0]:
             return "canales"
@@ -278,32 +301,41 @@ def clasificar(rutas):
     return por_rol
 
 
+def _convertir(fn, *args):
+    try:
+        return fn(*args)
+    except ErrorImportacion:
+        raise
+    except (KeyError, ValueError, TypeError, IndexError, OSError) as exc:
+        raise ErrorImportacion(f"No se pudo convertir la salida del tracker: {exc!r}") from exc
+
+
 def convertir(rutas, destino=None):
     """Convierte los archivos elegidos al formato común y devuelve la ruta del JSON creado.
 
-    Tracker A: trayectorias.csv + conteos.csv + canales.json + meta.json
-    Tracker B: resultados.json + CSV de detecciones con id
+    Un solo JSON: tracker C (formato «tracker-resultados») o tracker B completo.
+    Con CSV: tracker A (trayectorias + conteos + canales + meta) o
+    tracker B (resultados.json + CSV de detecciones).
     """
     rutas = [str(r) for r in rutas]
     roles = clasificar(rutas)
 
-
-    if "tracker_c" in roles:
+    solos = [r for r in ("tracker_c", "resultados_completo") if r in roles]
+    if solos:
         if len(roles) > 1:
-            raise ErrorImportacion("El JSON del tracker ya trae todo: selecciónalo solo.")
-        try:
-            datos = desde_tracker_c(roles["tracker_c"])
-        except (KeyError, ValueError, TypeError, OSError) as exc:
-            raise ErrorImportacion(f"No se pudo convertir la salida del tracker: {exc!r}") from exc
-        referencia = roles["tracker_c"]
+            raise ErrorImportacion(
+                "Cada JSON del tracker trae todo: selecciona un solo archivo por video.")
+        rol = solos[0]
+        if rol == "tracker_c":
+            datos = _convertir(desde_tracker_c, roles[rol])
+        else:
+            datos = _convertir(desde_tracker_b, roles[rol])
+        referencia = roles[rol]
     elif "resultados" in roles:
         tray = roles.get("trayectorias") or roles.get("detecciones")
         if tray is None:
             raise ErrorImportacion("Falta el CSV de detecciones junto a resultados.json.")
-        try:
-            datos = desde_tracker_b(roles["resultados"], tray)
-        except (KeyError, ValueError, TypeError, OSError) as exc:
-            raise ErrorImportacion(f"No se pudo convertir la salida del tracker: {exc!r}") from exc
+        datos = _convertir(desde_tracker_b, roles["resultados"], tray)
         referencia = roles["resultados"]
     else:
         faltan = [n for n in ("trayectorias", "conteos", "canales", "meta") if n not in roles]
@@ -312,11 +344,8 @@ def convertir(rutas, destino=None):
                 "Faltan archivos del tracker: " + ", ".join(f"{n}" for n in faltan) + ".\n"
                 "Selecciona juntos trayectorias.csv, conteos.csv, canales.json y meta.json."
             )
-        try:
-            datos = desde_tracker_a(roles["trayectorias"], roles["conteos"],
-                                    roles["canales"], roles["meta"])
-        except (KeyError, ValueError, TypeError, OSError) as exc:
-            raise ErrorImportacion(f"No se pudo convertir la salida del tracker: {exc!r}") from exc
+        datos = _convertir(desde_tracker_a, roles["trayectorias"], roles["conteos"],
+                           roles["canales"], roles["meta"])
         referencia = roles["trayectorias"]
 
     if not datos["detecciones"]:
