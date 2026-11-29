@@ -639,15 +639,7 @@ def _actualizar_boton_revisada():
     boton_revisada.configure(text="↺  Quitar  R" if elegida else "✓  Revisada  R")
 
 
-def _aplicar_estado_tarjeta(indice):
-    if not 0 <= indice < min(len(detalles_tarjetas), len(alertas_detectadas)):
-        return
-    punto, titulo, marca = detalles_tarjetas[indice]
-    alerta = alertas_detectadas[indice]
-    revisada = _esta_revisada(alerta)
-    punto.configure(fg=GREEN if revisada else _color_alerta(alerta))
-    titulo.configure(fg=MUTED if revisada else WHITE)
-    marca.configure(text="✓ REVISADA" if revisada else "")
+
 
 
 def _registrar_revision(alerta):
@@ -969,22 +961,119 @@ def _limpiar_tarjetas():
     frames_tarjetas = []
     detalles_tarjetas = []
 
+# ---------------------------------------------------------------------------
+# TARJETAS DEL MOTOR DE ALERTAS (nuevo diseño)
+#
+# En visor_video.py BORRA estas cuatro funciones:
+#     _aplicar_estado_tarjeta, _construir_tarjetas,
+#     _resaltar_tarjetas, _cambiar_fondo
+# y pega este bloque completo en su lugar (en cualquier punto del módulo,
+# por ejemplo donde estaba _construir_tarjetas).
+#
+# Cambios:
+#   - Barra de color a la izquierda (rojo/ámbar; verde si está revisada).
+#   - Se muestra el tiempo del video junto al número de frame.
+#   - Toda la tarjeta es clicable (también la línea de ID y cualquier
+#     elemento interno) y lleva al frame de la alerta.
+#   - Efecto hover: borde azul y fondo más claro al pasar el mouse.
+#   - Se elimina el texto "CLICK PARA SALTAR"; ahora hay un "›" discreto.
+# ---------------------------------------------------------------------------
 
-def _seleccionar_alerta(indice, saltar=False):
-    global alerta_seleccionada
-    if not 0 <= indice < len(alertas_detectadas):
+SELECT_BG = "#374151"
+HOVER_BG = "#323844"
+FONDOS_TARJETA = (PANEL_ALT, SELECT_BG, HOVER_BG)
+
+tarjeta_hover = None
+
+
+def _aplicar_estado_tarjeta(indice):
+    if not 0 <= indice < min(len(detalles_tarjetas), len(alertas_detectadas)):
         return
-    alerta_seleccionada = indice
-    _resaltar_tarjetas()
-    _actualizar_boton_revisada()
-    if saltar:
-        detener_reproduccion()
-        ir_a_frame(alertas_detectadas[indice].cuadro)
+    punto, titulo, marca, barra = detalles_tarjetas[indice]
+    alerta = alertas_detectadas[indice]
+    revisada = _esta_revisada(alerta)
+    color = GREEN if revisada else _color_alerta(alerta)
+    punto.configure(fg=color)
+    barra.configure(bg=color)
+    titulo.configure(fg=MUTED if revisada else WHITE)
+    marca.configure(text="✓ REVISADA" if revisada else "")
+
+
+def _cambiar_fondo(widget, nuevo):
+    try:
+        if widget.cget("bg") in FONDOS_TARJETA:
+            widget.configure(bg=nuevo)
+    except tk.TclError:
+        pass
+    for hijo in widget.winfo_children():
+        _cambiar_fondo(hijo, nuevo)
+
+
+def _estilo_tarjeta(indice, hover=False):
+    if not 0 <= indice < len(frames_tarjetas):
+        return
+    borde, tarjeta, alerta = frames_tarjetas[indice]
+    activo = alerta.cuadro == cuadro_actual
+    elegido = indice == alerta_seleccionada
+    borde.configure(bg=RED if activo else AMBER if elegido else BLUE if hover else BORDER)
+    fondo = SELECT_BG if (activo or elegido) else HOVER_BG if hover else PANEL_ALT
+    tarjeta.configure(bg=fondo)
+    for hijo in tarjeta.winfo_children():
+        _cambiar_fondo(hijo, fondo)
+
+
+def _resaltar_tarjetas():
+    for indice in range(len(frames_tarjetas)):
+        _estilo_tarjeta(indice, hover=(indice == tarjeta_hover))
+
+
+def _hover_tarjeta(indice, dentro):
+    global tarjeta_hover
+    if dentro:
+        if tarjeta_hover is not None and tarjeta_hover != indice:
+            _estilo_tarjeta(tarjeta_hover, hover=False)
+        tarjeta_hover = indice
+    elif tarjeta_hover == indice:
+        tarjeta_hover = None
+    _estilo_tarjeta(indice, hover=dentro)
+
+
+def _salir_tarjeta(_evento, indice):
+    """Quita el hover solo si el mouse salió de la tarjeta completa."""
+    if not 0 <= indice < len(frames_tarjetas):
+        return
+    borde = frames_tarjetas[indice][0]
+    try:
+        x, y = borde.winfo_pointerxy()
+        bajo = borde.winfo_containing(x, y)
+    except tk.TclError:
+        bajo = None
+    if bajo is not None and (str(bajo) == str(borde)
+                             or str(bajo).startswith(str(borde) + ".")):
+        return
+    _hover_tarjeta(indice, False)
+
+
+def _enlazar_tarjeta(widget, indice):
+    """Hace que cualquier parte de la tarjeta responda al clic, rueda y hover."""
+    try:
+        widget.configure(cursor="hand2")
+    except tk.TclError:
+        pass
+    widget.bind("<Button-1>", lambda e, i=indice: _seleccionar_alerta(i, True))
+    widget.bind("<MouseWheel>", _al_mousewheel)
+    widget.bind("<Button-4>", _al_mousewheel)
+    widget.bind("<Button-5>", _al_mousewheel)
+    widget.bind("<Enter>", lambda e, i=indice: _hover_tarjeta(i, True))
+    for hijo in widget.winfo_children():
+        _enlazar_tarjeta(hijo, indice)
 
 
 def _construir_tarjetas():
+    global tarjeta_hover
     if panel_tarjetas is None:
         return
+    tarjeta_hover = None
     _limpiar_tarjetas()
     if not alertas_detectadas:
         vacio = tk.Frame(panel_tarjetas, bg=PANEL)
@@ -1004,15 +1093,23 @@ def _construir_tarjetas():
     for indice, alerta in enumerate(alertas_detectadas):
         borde = tk.Frame(panel_tarjetas, bg=BORDER, padx=1, pady=1)
         borde.pack(fill="x", padx=(8, 12), pady=(0, 9))
-        tarjeta = tk.Frame(borde, bg=PANEL_ALT, cursor="hand2", padx=11, pady=11)
-        tarjeta.pack(fill="both")
+
+        barra = tk.Frame(borde, bg=_color_alerta(alerta), width=4)
+        barra.pack(side="left", fill="y")
+        tarjeta = tk.Frame(borde, bg=PANEL_ALT, padx=12, pady=11)
+        tarjeta.pack(side="left", fill="both", expand=True)
+
+        # Fila 1: frame + tiempo a la izquierda, tubo a la derecha.
         encabezado = tk.Frame(tarjeta, bg=PANEL_ALT)
         encabezado.pack(fill="x")
-        n_frame = _etiqueta(encabezado, f"FRAME {alerta.cuadro + 1:05d}", WHITE,
-                            (MONO, 10, "bold"))
-        n_frame.pack(side="left")
-        tk.Label(encabezado, text=f"TUBO {alerta.canal}", bg=PANEL_ALT,
-                 fg=MUTED, font=(MONO, 9)).pack(side="right")
+        _etiqueta(encabezado, f"FRAME {alerta.cuadro + 1:05d}", WHITE,
+                  (MONO, 10, "bold")).pack(side="left")
+        _etiqueta(encabezado, _formatear_tiempo(alerta.cuadro), MUTED,
+                  (MONO, 9)).pack(side="left", padx=(8, 0))
+        _etiqueta(encabezado, f"TUBO {alerta.canal}", MUTED,
+                  (MONO, 9)).pack(side="right")
+
+        # Fila 2: punto de color + título, marca de revisada y flecha.
         segunda = tk.Frame(tarjeta, bg=PANEL_ALT)
         segunda.pack(fill="x", pady=(7, 0))
         punto = tk.Label(segunda, text="●", bg=PANEL_ALT, fg=_color_alerta(alerta),
@@ -1020,44 +1117,34 @@ def _construir_tarjetas():
         punto.pack(side="left")
         titulo = _etiqueta(segunda, _titulo_alerta(alerta), WHITE, (UI, 10, "bold"))
         titulo.pack(side="left", padx=(5, 0))
-        marca = tk.Label(segunda, text="", bg=PANEL_ALT, fg=GREEN, font=(MONO, 8, "bold"))
-        marca.pack(side="right")
+        _etiqueta(segunda, "›", MUTED, (UI, 14, "bold")).pack(side="right")
+        marca = tk.Label(segunda, text="", bg=PANEL_ALT, fg=GREEN,
+                         font=(MONO, 8, "bold"))
+        marca.pack(side="right", padx=(0, 8))
+
+        # Fila 3: IDs involucrados.
         ids = ", ".join(alerta.ids_pez) if alerta.ids_pez else "—"
-        _etiqueta(tarjeta, f"ID: {ids}", MUTED, (MONO, 9), anchor="w").pack(fill="x", pady=(4, 0))
-        saltar = _etiqueta(tarjeta, "CLICK PARA SALTAR  ›", AMBER,
-                           (UI, 8, "bold"), anchor="w")
-        saltar.pack(fill="x", pady=(8, 0))
-        for elemento in (borde, tarjeta, encabezado, segunda, n_frame, titulo, saltar):
-            elemento.bind("<Button-1>", lambda e, i=indice: _seleccionar_alerta(i, True))
-            elemento.bind("<MouseWheel>", _al_mousewheel)
-        for hijo in list(segunda.winfo_children()) + list(encabezado.winfo_children()):
-            hijo.bind("<Button-1>", lambda e, i=indice: _seleccionar_alerta(i, True))
-            hijo.bind("<MouseWheel>", _al_mousewheel)
+        _etiqueta(tarjeta, f"ID: {ids}", MUTED, (MONO, 9),
+                  anchor="w").pack(fill="x", pady=(4, 0))
+
         frames_tarjetas.append((borde, tarjeta, alerta))
-        detalles_tarjetas.append((punto, titulo, marca))
+        detalles_tarjetas.append((punto, titulo, marca, barra))
+
+        _enlazar_tarjeta(borde, indice)
+        borde.bind("<Leave>", lambda e, i=indice: _salir_tarjeta(e, i))
         _aplicar_estado_tarjeta(indice)
     _resaltar_tarjetas()
 
-
-def _resaltar_tarjetas():
-    for indice, (borde, tarjeta, alerta) in enumerate(frames_tarjetas):
-        activo = (alerta.cuadro == cuadro_actual)
-        elegido = indice == alerta_seleccionada
-        borde.configure(bg=RED if activo else AMBER if elegido else BORDER)
-        fondo = "#374151" if activo or elegido else PANEL_ALT
-        tarjeta.configure(bg=fondo)
-        for hijo in tarjeta.winfo_children():
-            _cambiar_fondo(hijo, PANEL_ALT, fondo)
-
-
-def _cambiar_fondo(widget, anterior, nuevo):
-    try:
-        if widget.cget("bg") in (anterior, "#374151"):
-            widget.configure(bg=nuevo)
-    except tk.TclError:
-        pass
-    for hijo in widget.winfo_children():
-        _cambiar_fondo(hijo, anterior, nuevo)
+def _seleccionar_alerta(indice, saltar=False):
+    global alerta_seleccionada
+    if not 0 <= indice < len(alertas_detectadas):
+        return
+    alerta_seleccionada = indice
+    _resaltar_tarjetas()
+    _actualizar_boton_revisada()
+    if saltar:
+        detener_reproduccion()
+        ir_a_frame(alertas_detectadas[indice].cuadro)
 
 
 def _al_mousewheel(evento):
